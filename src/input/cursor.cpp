@@ -20,6 +20,7 @@
 // clang-format off
 #include <algorithm>
 #include <cmath>
+#include <linux/input-event-codes.h>
 #include "wlr.h"
 // clang-format on
 #include "workspace/workspace.h"
@@ -205,6 +206,15 @@ namespace umbriel {
     if (m_hotCornerTimer != nullptr) {
       wl_event_source_remove(m_hotCornerTimer);
     }
+    if (m_scroll.indicator) {
+      wlr_cursor_destroy(m_scroll.indicator);
+    }
+    if (m_scrollTimer) {
+      wl_event_source_remove(m_scrollTimer);
+    }
+    if (m_shakeTimer) {
+      wl_event_source_remove(m_shakeTimer);
+    }
     if (m_hideTimer != nullptr) {
       wl_event_source_remove(m_hideTimer);
     }
@@ -261,6 +271,16 @@ namespace umbriel {
 
   void Cursor::applyConfig() {
     const Config::Input::Cursor& configured = config().input.cursor;
+    if (m_scroll.surface
+        && (!configured.middleClickScroll
+            || configured.middleScrollWindows != m_scroll.windows
+            || configured.theme != m_xcursorTheme
+            || configured.size != m_xcursorSize)) {
+      endMiddleScroll(monotonicMsec(), false);
+    }
+    if (!configured.shake) {
+      resetShake();
+    }
     updateHideTimer();
     cancelHotCorner();
     updateHotCorner();
@@ -276,6 +296,7 @@ namespace umbriel {
 
     wlr_xcursor_manager* oldManager = m_xcursorManager;
     m_xcursorManager = manager;
+    m_shakeImage = {};
     m_xcursorTheme = configured.theme;
     m_xcursorSize = configured.size;
 
@@ -364,7 +385,7 @@ namespace umbriel {
     // disrupts simultaneous mouse and keyboard input in games and other
     // interactive clients. The release restarts the inactivity timer, and a
     // later keypress can hide the cursor normally.
-    if (m_cursorHidden || m_server->seat()->wlr()->pointer_state.button_count != 0) {
+    if (m_cursorHidden || m_scroll.surface || m_server->seat()->wlr()->pointer_state.button_count != 0) {
       return;
     }
     m_cursorHidden = true;
@@ -1049,6 +1070,38 @@ namespace umbriel {
       }
     }
 
+    if (m_scroll.surface) {
+      if (canCaptureInput() && m_scroll.surface == m_server->seat()->wlr()->pointer_state.focused_surface) {
+        m_scroll.distance += std::hypot(event->delta_x, event->delta_y);
+        if (!m_scroll.active && m_scroll.distance > 8) {
+          scrollTick(this);
+        }
+        if (m_scroll.active) {
+          const bool atAnchor = !m_scroll.x && !m_scroll.y;
+          auto* layout = m_server->outputLayout();
+          wlr_box box{};
+          wlr_output_layout_get_box(layout, wlr_output_layout_output_at(layout, m_cursor->x, m_cursor->y), &box);
+          if (box.width > 0 && box.height > 0) {
+            m_scroll.x =
+                std::clamp(m_scroll.x + event->delta_x, box.x - m_cursor->x, box.x + box.width - 1 - m_cursor->x);
+            m_scroll.y =
+                std::clamp(m_scroll.y + event->delta_y, box.y - m_cursor->y, box.y + box.height - 1 - m_cursor->y);
+          }
+          const double offset = std::max(std::abs(m_scroll.x), std::abs(m_scroll.y));
+          m_scroll.dragged |= offset > config().input.cursor.middleScrollDeadZone;
+          if (m_scroll.indicator) {
+            wlr_cursor_warp_closest(m_scroll.indicator, nullptr, m_cursor->x + m_scroll.x, m_cursor->y + m_scroll.y);
+            if (atAnchor && offset > 0) {
+              wlr_cursor_set_xcursor(m_scroll.indicator, m_xcursorManager, "default");
+            } else if (!offset) {
+              wlr_cursor_unset_image(m_scroll.indicator);
+            }
+          }
+        }
+        return;
+      }
+      endMiddleScroll(event->time_msec, false);
+    }
     sendRelativeMotion(event->time_msec, event->delta_x, event->delta_y, event->unaccel_dx, event->unaccel_dy);
 
     if (refreshPointerLock()) {
@@ -1069,11 +1122,17 @@ namespace umbriel {
     const double oldX = m_cursor->x;
     const double oldY = m_cursor->y;
     wlr_cursor_move(m_cursor, &event->pointer->base, dx, dy);
+    if (config().input.cursor.shake && !m_activeConstraint && !m_scroll.surface) {
+      detectShake(event->time_msec);
+    }
     processMotion(event->time_msec, oldX, oldY);
   }
 
   void Cursor::handleMotionAbsolute(void* data) {
     auto* event = static_cast<wlr_pointer_motion_absolute_event*>(data);
+    if (m_scroll.surface) {
+      endMiddleScroll(event->time_msec, false);
+    }
     noteActivity();
     m_server->notifyInputActivity();
     const bool locked = refreshPointerLock();
@@ -1118,6 +1177,10 @@ namespace umbriel {
     if (InputCapture* capture = m_server->inputCapture(); capture != nullptr && (capture->capabilities() & 2U) != 0) {
       m_server->notifyIdleActivity();
       if (event->state == WL_POINTER_BUTTON_STATE_RELEASED) {
+        if (event->button == BTN_MIDDLE && m_scroll.source == &event->pointer->base) {
+          m_scroll.source = nullptr;
+          return;
+        }
         m_server->pendingReleases().forgetPress(&event->pointer->base, event->button);
         std::erase(m_swallowedButtons, event->button);
       }
@@ -1170,6 +1233,9 @@ namespace umbriel {
 
   void Cursor::handleAxis(void* data) {
     auto* event = static_cast<wlr_pointer_axis_event*>(data);
+    if (m_scroll.surface) {
+      endMiddleScroll(monotonicMsec(), false);
+    }
     if (m_server->selectingRegion()) {
       m_server->notifyInputActivity();
       if (event->orientation == WL_POINTER_AXIS_VERTICAL_SCROLL) {
@@ -1526,6 +1592,9 @@ namespace umbriel {
     wlr_output* pointerOutput = wlr_output_layout_output_at(m_server->outputLayout(), m_cursor->x, m_cursor->y);
     if (pointerOutput != m_pointerOutput) {
       m_pointerOutput = pointerOutput;
+      if (m_shakeScale > 1) {
+        drawMagnifiedCursor();
+      }
       // `focused` in the workspaces payload is the active workspace of the cursor's output, so crossing heads changes
       // it even when no workspace activates: a switch to a workspace already active elsewhere only warps the cursor.
       m_server->scheduleIpcWorkspacesEvent();

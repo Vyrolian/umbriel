@@ -1658,6 +1658,9 @@ namespace umbriel {
       // No-op while it is still bound.
       wlr_scene_output_layout_add_output(m_server->sceneLayout(), layoutOutput, m_sceneOutput);
     } else {
+      // Disabled outputs may never flush another layer arrange. Retire their
+      // global blur marker before another output can occupy the old bounds.
+      updateOptimizedBlur({});
       wlr_output_layout_remove(m_server->outputLayout(), m_output);
     }
     applyOutputEffects();
@@ -1690,6 +1693,9 @@ namespace umbriel {
       wlr_output_layout_output* layoutOutput = wlr_output_layout_add(m_server->outputLayout(), m_output, x, y);
       wlr_scene_output_layout_add_output(m_server->sceneLayout(), layoutOutput, m_sceneOutput);
     } else {
+      // Disabled outputs may never flush another layer arrange. Retire their
+      // global blur marker before another output can occupy the old bounds.
+      updateOptimizedBlur({});
       wlr_output_layout_remove(m_server->outputLayout(), m_output);
     }
     applyOutputEffects();
@@ -2043,7 +2049,7 @@ namespace umbriel {
 
   void Output::updateOptimizedBlur(const wlr_box& fullArea) {
     const auto& blur = config().appearance.blur;
-    if (!blur.enabled || !config().optimizedBlurNeeded()) {
+    if (!desktopEnabled() || !blur.enabled || !config().optimizedBlurNeeded()) {
       if (m_optimizedBlur != nullptr) {
         wlr_scene_node_destroy(&m_optimizedBlur->node);
         m_optimizedBlur = nullptr;

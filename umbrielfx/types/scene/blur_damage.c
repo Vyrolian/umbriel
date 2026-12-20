@@ -108,8 +108,7 @@ static bool apply_blur_region(
   return touched;
 }
 bool blur_samples_composition(
-    struct wlr_scene_output* scene_output, struct wlr_buffer* buffer, const struct scene_blur_usage* usage, bool linear,
-    bool reads_composition
+    struct wlr_buffer* buffer, const struct scene_blur_usage* usage, bool linear, bool reads_composition
 ) {
   if (usage->has_live_consumer) {
     return true;
@@ -117,14 +116,10 @@ bool blur_samples_composition(
   if (!usage->has_optimized_marker && !usage->has_optimized_consumer) {
     return false;
   }
-  if (usage->has_dirty_optimized_marker && usage->has_optimized_consumer) {
+  if (usage->has_optimized_consumer && (!usage->cache_ready || usage->has_dirty_optimized_marker)) {
     return true;
   }
-  return linear
-      || reads_composition
-      || !fx_renderer_sdr_direct_matches_composition(buffer)
-      || (usage->has_optimized_consumer
-          && !fx_renderer_optimized_blur_ready(scene_output->output, buffer, usage->has_partial_optimized));
+  return linear || reads_composition || !fx_renderer_sdr_direct_matches_composition(buffer);
 }
 
 // A bottom-layer blur skips live drawing and saved-pixel compensation only when the
@@ -165,8 +160,7 @@ static bool scene_blur_is_live(
 bool scene_output_prepare_blur_damage(
     struct wlr_scene_output* scene_output, struct wlr_output_state* state, struct wlr_buffer* buffer,
     struct fx_gles_render_pass* fx_pass, struct render_data* data, const struct scene_blur_usage* blur_usage,
-    struct fx_offscreen_buffers* fbos, bool rebuild_optimized_blur, const struct wlr_box* rebuild_box,
-    bool blur_composition
+    struct fx_offscreen_buffers* fbos, bool rebuild_optimized_blur, bool blur_composition
 ) {
   struct wlr_output* output = scene_output->output;
   const bool track_blur_damage = blur_usage->has_consumer;
@@ -184,20 +178,10 @@ bool scene_output_prepare_blur_damage(
     }
     wlr_output_state_set_damage(state, &full_damage);
     pixman_region32_fini(&full_damage);
-  } else if (rebuild_optimized_blur) {
-    pixman_region32_t opt_damage;
-    pixman_region32_init_rect(
-        &opt_damage, rebuild_box->x - scene_output->x, rebuild_box->y - scene_output->y, rebuild_box->width,
-        rebuild_box->height
-    );
-    logical_to_buffer_coords(&opt_damage, data, true);
-    pixman_region32_intersect_rect(&opt_damage, &opt_damage, 0, 0, buffer->width, buffer->height);
-    pixman_region32_union(&data->damage, &data->damage, &opt_damage);
-    pixman_region32_fini(&opt_damage);
   }
   bool should_compensate_blur = false;
   bool optimized_ready = blur_usage->has_optimized_consumer && fx_render_pass_has_usable_optimized_blur(fx_pass, fbos);
-  bool optimized_no_blur_ready = optimized_ready && fbos != NULL && fbos->optimized_no_blur_buffer != NULL;
+  bool optimized_no_blur_ready = optimized_ready && blur_usage->cache_ready && blur_usage->has_partial_optimized;
   if (track_blur_damage && pixman_region32_not_empty(&data->damage)) {
     // Blur artifact prevention
     // Note: Supports individual blur node blur_data

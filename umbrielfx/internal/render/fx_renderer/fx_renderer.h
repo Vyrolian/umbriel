@@ -28,9 +28,11 @@ enum wlr_color_transfer_function fx_output_get_sdr_transfer_function(struct wlr_
 // offscreen frames, so they keep composing offscreen.
 bool fx_renderer_sdr_direct_matches_composition(struct wlr_buffer* buffer);
 
-// Whether the saved optimized blur is valid, encoded SDR and matches this
-// output buffer's size and effect format.
-bool fx_renderer_optimized_blur_ready(struct wlr_output* output, struct wlr_buffer* buffer, bool needs_no_blur);
+// Validate the cache against the pending output before constructing the final render list.
+bool fx_renderer_optimized_blur_ready(
+    struct wlr_output* output, int width, int height, uint32_t output_format, struct wlr_color_transform* transform,
+    bool needs_no_blur
+);
 
 struct fx_renderer_stats {
   uint64_t alloc_count;

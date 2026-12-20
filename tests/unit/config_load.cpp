@@ -3681,6 +3681,13 @@ UMBRIEL_TEST(hardwareCursorCanBeDisabled) {
 hardware_cursor = false
 follows_focus = true
 hide_when_typing = true
+shake = false
+middle_click_scroll = false
+middle_click_scroll_mode = "hold"
+middle_click_scroll_speed = 1.5
+middle_click_scroll_acceleration = 2.0
+middle_click_scroll_dead_zone = 20
+middle_click_scroll_hold_ms = 250
 )");
 
   ConfigStore& store = umbriel::configStore();
@@ -3691,6 +3698,13 @@ hide_when_typing = true
   CHECK(!store.config().input.cursor.hardwareCursor);
   CHECK(store.config().input.cursor.followsFocus);
   CHECK(store.config().input.cursor.hideWhenTyping);
+  CHECK(!store.config().input.cursor.shake);
+  CHECK(!store.config().input.cursor.middleClickScroll);
+  CHECK(!store.config().input.cursor.middleScrollWindows);
+  CHECK(store.config().input.cursor.middleScrollSpeed == 1.5);
+  CHECK(store.config().input.cursor.middleScrollAcceleration == 2.0);
+  CHECK(store.config().input.cursor.middleScrollDeadZone == 20);
+  CHECK(store.config().input.cursor.middleScrollHoldMs == 250);
   CHECK(!containsDiagnostic(store, "unknown key input.cursor.hardware_cursor"));
   CHECK(!containsDiagnostic(store, "unknown key input.cursor.follows_focus"));
   CHECK(!containsDiagnostic(store, "unknown key input.cursor.hide_when_typing"));

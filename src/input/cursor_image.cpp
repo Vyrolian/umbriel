@@ -1,5 +1,6 @@
 #include "config/config.h"
 #include "input/cursor.h"
+#include "input/event_time.h"
 #include "input/seat.h"
 #include "input/xcursor_matcher.h"
 #include "server/server.h"
@@ -63,6 +64,9 @@ namespace umbriel {
     }
     m_activeXcursorManager = nullptr;
     m_activeXcursorName.clear();
+    if (m_shakeScale > 1) {
+      drawMagnifiedCursor();
+    }
   }
 
   void Cursor::setCursorShape(const char* name, wl_client* owner) {
@@ -93,6 +97,9 @@ namespace umbriel {
     }
     m_activeXcursorManager = nullptr;
     m_activeXcursorName.clear();
+    if (m_shakeScale > 1) {
+      drawMagnifiedCursor();
+    }
   }
 
   void Cursor::captureXwaylandCursorImage(wlr_buffer* buffer) {
@@ -263,6 +270,9 @@ namespace umbriel {
   }
 
   void Cursor::notePointerFocusChange(wlr_surface* newSurface) {
+    if (m_scroll.surface && newSurface != m_scroll.surface) {
+      endMiddleScroll(monotonicMsec(), false);
+    }
     if (newSurface != nullptr
         && m_clientCursorOwner != nullptr
         && wl_resource_get_client(newSurface->resource) == m_clientCursorOwner) {
@@ -280,6 +290,9 @@ namespace umbriel {
     }
     m_activeXcursorManager = m_xcursorManager;
     m_activeXcursorName = name;
+    if (m_shakeScale > 1) {
+      drawMagnifiedCursor();
+    }
   }
 
 #ifdef UMBRIEL_HARNESS
@@ -315,6 +328,9 @@ namespace umbriel {
 #endif
 
   void Cursor::setCompositorCursor(const char* name) {
+    if (m_scroll.active && !name) {
+      return;
+    }
     if (name == nullptr) {
       if (m_compositorOwnsCursor) {
         restoreClientCursor();

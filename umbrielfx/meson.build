@@ -339,6 +339,7 @@ if build_tests
     'renderer-destroy',
     'persistent-scene',
     'occlusion',
+    'blur-output-occlusion',
     'background-clear',
     'fractional-geometry',
     'fractional-snapshot',

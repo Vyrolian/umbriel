@@ -1537,6 +1537,13 @@ namespace umbriel {
         // Warp to a newly mapped window that receives initial focus.
         bool warpOnOpen = false;
         bool hideWhenTyping = false;
+        bool shake = true;
+        bool middleClickScroll = true;
+        bool middleScrollWindows = true;
+        double middleScrollSpeed = 1.0;
+        double middleScrollAcceleration = 2.2;
+        int middleScrollDeadZone = 15;
+        int middleScrollHoldMs = 135;
         // Milliseconds without pointer activity before hiding the cursor. Zero disables it.
         int hideTimeoutMs = 0;
         // Hide the cursor while the touchscreen is used; pointer activity restores it.

@@ -2,6 +2,7 @@
 // on a headless output. Each case name is a meson test; the executable
 // returns 77 without an FP16-capable render node.
 #include "types/scene/effects.h"
+#include "types/wlr_scene.h"
 
 #include "render/fx_renderer/effect.h"
 #include "render_fixture.h"
@@ -612,6 +613,70 @@ static bool test_persistent_scene(struct fixture* fixture) {
   wlr_scene_node_set_animation(&effect->node, FX_SLOT_WINDOW, green, &parameters);
   fx_effect_shader_unref(green);
   wlr_scene_node_destroy(&scene->tree.node);
+  return ok;
+}
+
+// A launcher may update both outputs together. Blur on the right must
+// preserve fullscreen occlusion on the left, even at their shared edge.
+static bool test_blur_output_occlusion(struct fixture* fixture) {
+  struct wlr_scene* scene = wlr_scene_create();
+  struct wlr_output* second = wlr_headless_add_output(fixture->backend, TEST_WIDTH, TEST_HEIGHT);
+  bool ok = false;
+  if (!second || !wlr_output_init_render(second, fixture->allocator, fixture->renderer)) {
+    goto out;
+  }
+  for (int i = 0; i < 2; ++i) {
+    struct wlr_output* output = i ? second : fixture->output;
+    struct wlr_output_state state;
+    wlr_output_state_init(&state);
+    wlr_output_state_set_enabled(&state, true);
+    wlr_output_state_set_custom_mode(&state, TEST_WIDTH, TEST_HEIGHT, 60000);
+    bool enabled = wlr_output_commit_state(output, &state);
+    wlr_output_state_finish(&state);
+    if (!enabled) {
+      goto out;
+    }
+    wlr_scene_output_set_position(wlr_scene_output_create(scene, output), i * TEST_WIDTH, 0);
+  }
+  wlr_scene_set_blur_data(scene, 1, 1, 0, 1, 1, 1);
+  const float white[4] = {1, 1, 1, 1}, black[4] = {0, 0, 0, 1};
+  struct wlr_scene_rect* wallpaper = wlr_scene_rect_create(&scene->tree, 2 * TEST_WIDTH, TEST_HEIGHT, white);
+  struct wlr_scene_optimized_blur* left = wlr_scene_optimized_blur_create(&scene->tree, TEST_WIDTH, TEST_HEIGHT);
+  struct wlr_scene_optimized_blur* right = wlr_scene_optimized_blur_create(&scene->tree, TEST_WIDTH, TEST_HEIGHT);
+  wlr_scene_node_set_position(&right->node, TEST_WIDTH, 0);
+  struct wlr_scene_rect* underlay = wlr_scene_rect_create(&scene->tree, 2 * TEST_WIDTH, TEST_HEIGHT, black);
+  struct wlr_scene_blur* blur = wlr_scene_blur_create(&scene->tree, TEST_WIDTH, TEST_HEIGHT);
+  wlr_scene_node_set_position(&blur->node, TEST_WIDTH, 0);
+  wlr_scene_blur_set_should_only_blur_bottom_layer(blur, true);
+  struct wlr_scene_rect* cover = wlr_scene_rect_create(&scene->tree, TEST_WIDTH, TEST_HEIGHT, black);
+  wlr_scene_optimized_blur_mark_dirty(right);
+  const struct wlr_box fullscreen = {0, 0, TEST_WIDTH, TEST_HEIGHT};
+  pixman_region32_t both;
+  pixman_region32_init_rect(&both, 0, 0, 2 * TEST_WIDTH, TEST_HEIGHT);
+  scene_update_region_collect(scene, &both, NULL);
+  ok = check(
+      !wlr_scene_node_visible_in_box(&wallpaper->node, &fullscreen), "right cache refresh respects left fullscreen"
+  );
+  ok &=
+      check(pixman_region32_contains_point(&wallpaper->node.visible, TEST_WIDTH, 0, NULL), "right wallpaper restored");
+  wlr_scene_optimized_blur_mark_dirty(left);
+  scene_update_region_collect(scene, &both, NULL);
+  ok &= check(!wlr_scene_node_visible_in_box(&wallpaper->node, &fullscreen), "idle dirty marker has no local consumer");
+  wlr_scene_blur_set_should_only_blur_bottom_layer(blur, false);
+  scene_update_region_collect(scene, &both, NULL);
+  ok &= check(!wlr_scene_node_visible_in_box(&underlay->node, &fullscreen), "live blur halo stops at the output edge");
+  wlr_scene_rect_set_size(cover, TEST_WIDTH + 1, TEST_HEIGHT);
+  scene_update_region_collect(scene, &both, NULL);
+  ok &= check(
+      pixman_region32_contains_point(&underlay->node.visible, TEST_WIDTH, 0, NULL), "live blur keeps its local halo"
+  );
+  ok &= check(!wlr_scene_node_visible_in_box(&underlay->node, &fullscreen), "local halo still respects fullscreen");
+  pixman_region32_fini(&both);
+out:
+  wlr_scene_node_destroy(&scene->tree.node);
+  if (second) {
+    wlr_output_destroy(second);
+  }
   return ok;
 }
 
@@ -4295,6 +4360,8 @@ int main(int argc, char* argv[]) {
     ok = test_renderer_destroy(&fixture);
   } else if (strcmp(argv[1], "persistent-scene") == 0) {
     ok = test_persistent_scene(&fixture);
+  } else if (strcmp(argv[1], "blur-output-occlusion") == 0) {
+    ok = test_blur_output_occlusion(&fixture);
   } else if (strcmp(argv[1], "occlusion") == 0) {
     ok = test_occlusion(&fixture);
   } else if (strcmp(argv[1], "background-clear") == 0) {

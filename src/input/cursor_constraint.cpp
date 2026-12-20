@@ -1,5 +1,6 @@
 #include "config/store.h"
 #include "input/cursor.h"
+#include "input/event_time.h"
 #include "input/seat.h"
 #include "layer/layer_surface.h"
 #include "output/output.h"
@@ -254,6 +255,12 @@ namespace umbriel {
   }
 
   void Cursor::forgetAbsoluteDevice(const wlr_input_device* device) {
+    if (m_scroll.source == device) {
+      if (m_scroll.surface) {
+        endMiddleScroll(monotonicMsec(), false);
+      }
+      m_scroll.source = nullptr;
+    }
     m_lockedMotion.positions.erase(device);
     if (m_lockedMotion.positions.empty()) {
       m_lockedMotion.hintBeforeRelative.reset();

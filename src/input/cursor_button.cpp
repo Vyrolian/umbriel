@@ -43,6 +43,24 @@ namespace umbriel {
       m_clientPointerPress.reset();
     }
     noteActivity();
+    if (pressed && m_scroll.surface) {
+      const bool consume = m_scroll.windows;
+      cancelMiddleScroll();
+      if (consume) {
+        m_server->notifyInputActivity();
+        m_swallowedButtons.push_back(button);
+        return;
+      }
+    } else if (!pressed && button == BTN_MIDDLE && m_scroll.source == source) {
+      m_server->notifyIdleActivity();
+      if (m_scroll.windows && m_scroll.dragged) {
+        cancelMiddleScroll();
+      } else if (m_scroll.surface && !m_scroll.windows) {
+        endMiddleScroll(timeMsec, true);
+      }
+      m_scroll.source = nullptr;
+      return;
+    }
     if (m_server->selectingRegion()) {
       m_server->notifyInputActivity();
       if (pressed) {
@@ -154,7 +172,7 @@ namespace umbriel {
     if (!modHeld && pressTiledEdge(timeMsec, button)) {
       return;
     }
-    deliverPress(timeMsec, button, surface, sx, sy, view, layer);
+    deliverPress(source, timeMsec, button, surface, sx, sy, view, layer);
   }
 
   bool Cursor::pressTiledEdge(uint32_t timeMsec, uint32_t button) {
@@ -500,7 +518,8 @@ namespace umbriel {
   }
 
   void Cursor::deliverPress(
-      uint32_t timeMsec, uint32_t button, wlr_surface* surface, double sx, double sy, View* view, LayerSurface* layer
+      const void* source, uint32_t timeMsec, uint32_t button, wlr_surface* surface, double sx, double sy, View* view,
+      LayerSurface* layer
   ) {
     // Pointer focus must match the surface under the cursor before the button
     // event so wl_data_device drag serial validation succeeds. A button carries no coordinates, so this also sends the
@@ -513,9 +532,14 @@ namespace umbriel {
     }
 
     m_server->seat()->notifyPointerModifiers();
-    const uint32_t serial = wlr_seat_pointer_notify_button(seat, timeMsec, button, WL_POINTER_BUTTON_STATE_PRESSED);
-    if (serial != 0 && seat->pointer_state.button_count == 1) {
-      m_clientPointerPress = ClientPointerPress{.button = button, .serial = serial, .x = m_cursor->x, .y = m_cursor->y};
+    // Defer only the button events. Click-to-focus still runs on press.
+    const bool deferred = button == BTN_MIDDLE && view && beginMiddleScroll(source, surface, timeMsec);
+    if (!deferred) {
+      const uint32_t serial = wlr_seat_pointer_notify_button(seat, timeMsec, button, WL_POINTER_BUTTON_STATE_PRESSED);
+      if (serial != 0 && seat->pointer_state.button_count == 1) {
+        m_clientPointerPress =
+            ClientPointerPress{.button = button, .serial = serial, .x = m_cursor->x, .y = m_cursor->y};
+      }
     }
     if (layer != nullptr) {
       if (!isXdgPopupSurface(surface)) {

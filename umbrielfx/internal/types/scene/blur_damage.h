@@ -13,6 +13,7 @@ struct scene_blur_usage {
   bool has_partial_optimized;
   bool has_optimized_marker;
   bool has_dirty_optimized_marker;
+  bool cache_ready;
 };
 
 struct scene_blur_usage scene_entries_classify_blur(
@@ -20,15 +21,13 @@ struct scene_blur_usage scene_entries_classify_blur(
 );
 
 bool blur_samples_composition(
-    struct wlr_scene_output* scene_output, struct wlr_buffer* buffer, const struct scene_blur_usage* usage, bool linear,
-    bool reads_composition
+    struct wlr_buffer* buffer, const struct scene_blur_usage* usage, bool linear, bool reads_composition
 );
 
 bool scene_output_prepare_blur_damage(
     struct wlr_scene_output* scene_output, struct wlr_output_state* state, struct wlr_buffer* buffer,
     struct fx_gles_render_pass* fx_pass, struct render_data* data, const struct scene_blur_usage* blur_usage,
-    struct fx_offscreen_buffers* fbos, bool rebuild_optimized_blur, const struct wlr_box* rebuild_box,
-    bool blur_composition
+    struct fx_offscreen_buffers* fbos, bool rebuild_optimized_blur, bool blur_composition
 );
 
 bool scene_output_mark_optimized_blur_dirty(

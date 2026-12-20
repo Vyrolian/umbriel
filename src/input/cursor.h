@@ -200,6 +200,7 @@ namespace umbriel {
     void attachInputDevice(wlr_input_device* device);
     void forgetAbsoluteDevice(const wlr_input_device* device);
     void applyConfig();
+    bool cancelMiddleScroll();
     // Recheck a stationary drag when its workspace layout or drop-zone policy changes.
     void refreshDropZonePreview();
     // Discard partial notches when compositor-owned wheel input changes context.
@@ -353,7 +354,8 @@ namespace umbriel {
     bool pressTabBar(uint32_t button, wlr_surface* surface, View* view, LayerSurface* layer);
     bool pressModGrab(uint32_t timeMsec, uint32_t button, View* view);
     void deliverPress(
-        uint32_t timeMsec, uint32_t button, wlr_surface* surface, double sx, double sy, View* view, LayerSurface* layer
+        const void* source, uint32_t timeMsec, uint32_t button, wlr_surface* surface, double sx, double sy, View* view,
+        LayerSurface* layer
     );
     void updatePointerOutput(bool allowFocusChange = true);
     // What viewAt found at a layout point, and the scene it was found in. A hit stays current while no scene update or
@@ -606,6 +608,41 @@ namespace umbriel {
     std::vector<uint8_t> m_clientCursorPixels;
     uint32_t m_clientCursorImageWidth = 0;
     uint32_t m_clientCursorImageHeight = 0;
+    struct ShakePoint {
+      double x, y;
+      uint32_t time;
+    };
+    std::vector<ShakePoint> m_shakePoints;
+    wl_event_source* m_shakeTimer = nullptr;
+    float m_shakeScale = 1, m_shakeFrom = 1, m_shakeTarget = 1;
+    uint32_t m_shakeStart = 0;
+    void detectShake(uint32_t time);
+    void resetShake();
+    static int shakeTick(void* data);
+    bool drawMagnifiedCursor();
+    struct ShakeImage {
+      std::string name;
+      int size = 0;
+      std::shared_ptr<wlr_buffer> buffer;
+      double hotspotX = 0, hotspotY = 0;
+    } m_shakeImage;
+    void loadShakeImage(const std::string& name, int size);
+
+    struct MiddleScroll {
+      // Keep the initiating device until release, even if the gesture is cancelled.
+      const void* source = nullptr;
+      wlr_surface* surface = nullptr;
+      wlr_cursor* indicator = nullptr;
+      bool windows = false, dragged = false;
+      uint32_t press = 0, last = 0;
+      double x = 0, y = 0, distance = 0;
+      bool active = false;
+      bool horizontal = false, vertical = false;
+    } m_scroll;
+    wl_event_source* m_scrollTimer = nullptr;
+    bool beginMiddleScroll(const void* source, wlr_surface* surface, uint32_t time);
+    void endMiddleScroll(uint32_t time, bool click);
+    static int scrollTick(void* data);
     wl_event_source* m_hideTimer = nullptr;
     wl_event_source* m_hotCornerTimer = nullptr;
     wl_event_source* m_dropZoneDwellTimer = nullptr;

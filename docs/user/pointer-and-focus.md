@@ -60,6 +60,13 @@ hide_on_touch = true
 | `hardware_cursor`  | `true`  | Use a hardware cursor plane when available.                       |
 | `follows_focus`    | `false` | Move the cursor to the window focused from the keyboard.          |
 | `warp_on_open`     | `false` | Move the cursor to a new window that takes focus as it opens.     |
+| `shake` | `true` | Shake to enlarge the cursor to 3×. Repeated shakes add 1× up to 6×. It shrinks after two seconds. |
+| `middle_click_scroll` | `true` | Enable middle-button autoscroll. Hold a modifier to send the click to the app. |
+| `middle_click_scroll_mode` | `"windows"` | Click and release to start, then move away from the anchor. Click again or press Escape to stop. If you hold and drag beyond the dead zone, releasing stops scrolling. Use `"hold"` to pass quick clicks to the app. |
+| `middle_click_scroll_speed` | `1.0` | Speed multiplier from 0.01 to 20. |
+| `middle_click_scroll_acceleration` | `2.2` | Exponent for distance beyond the dead zone, from 0.1 to 4. Set to 1 for linear scrolling. |
+| `middle_click_scroll_dead_zone` | `15` | Distance in logical pixels from the anchor before each axis starts scrolling, from 0 to 400. |
+| `middle_click_scroll_hold_ms` | `135` | In hold mode, activate after this delay (1 to 5000 ms) or after 8 pixels of motion. |
 | `hide_when_typing` | `false` | Hide the cursor after a non-modifier key press.                   |
 | `hide_timeout_ms`  | `0`     | Hide after this many idle milliseconds, up to 3600000; `0` never. |
 | `hide_on_touch`    | `true`  | Hide the cursor while using the touchscreen.                      |

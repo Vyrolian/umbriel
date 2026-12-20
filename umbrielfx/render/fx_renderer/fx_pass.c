@@ -132,39 +132,6 @@ static int blur_level_dim(int size, int divisor) {
   return dim > 0 ? dim : 1;
 }
 
-bool fx_renderer_optimized_blur_ready(struct wlr_output* output, struct wlr_buffer* buffer, bool needs_no_blur) {
-  const struct fx_offscreen_buffers* fbos = fx_offscreen_buffers_lookup(output);
-  struct wlr_dmabuf_attributes dmabuf;
-  if (fbos == NULL
-      || !wlr_buffer_get_dmabuf(buffer, &dmabuf)
-      || !fbos->optimized_blur_valid
-      || fbos->optimized_blur_sdr_tf != 0) {
-    return false;
-  }
-  const uint32_t format = effect_buffer_format(fbos->renderer, dmabuf.format, false, false);
-  const int half_w = blur_level_dim(buffer->width, 2);
-  const int half_h = blur_level_dim(buffer->height, 2);
-  const struct fx_framebuffer* blurred = fbos->optimized_blur_buffer;
-  if (blurred == NULL
-      || fbos->optimized_blur_source_width != buffer->width
-      || fbos->optimized_blur_source_height != buffer->height
-      || blurred->buffer->width != half_w
-      || blurred->buffer->height != half_h
-      || blurred->drm_format != format) {
-    return false;
-  }
-  if (needs_no_blur) {
-    const struct fx_framebuffer* unblurred = fbos->optimized_no_blur_buffer;
-    if (unblurred == NULL
-        || unblurred->buffer->width != buffer->width
-        || unblurred->buffer->height != buffer->height
-        || unblurred->drm_format != format) {
-      return false;
-    }
-  }
-  return true;
-}
-
 // Allocates or reuses *slot at the requested size. Restores the pass target;
 // returns NULL on allocation failure.
 static struct fx_framebuffer* ensure_offscreen_buffer_size(
@@ -3473,13 +3440,61 @@ static struct fx_framebuffer* get_main_buffer_blur(
   return result;
 }
 
-static bool offscreen_buffer_matches(
-    const struct fx_gles_render_pass* pass, const struct fx_framebuffer* buffer, int width, int height
-) {
+static bool offscreen_buffer_matches(const struct fx_framebuffer* buffer, int width, int height, uint32_t format) {
   return buffer != NULL
+      && buffer->buffer != NULL
       && buffer->buffer->width == width
       && buffer->buffer->height == height
-      && buffer->drm_format == offscreen_buffer_format(pass, false);
+      && buffer->drm_format == format;
+}
+
+static bool optimized_buffers_fit(const struct fx_offscreen_buffers* fbos, int width, int height, uint32_t format) {
+  return fbos->optimized_blur_source_width == width
+      && fbos->optimized_blur_source_height == height
+      && offscreen_buffer_matches(
+             fbos->optimized_blur_buffer, blur_level_dim(width, 2), blur_level_dim(height, 2), format
+      );
+}
+
+static bool optimized_cache_matches(
+    const struct fx_offscreen_buffers* fbos, int width, int height, uint32_t format,
+    enum wlr_color_transfer_function sdr_tf, bool needs_no_blur
+) {
+  return fbos != NULL
+      && fbos->optimized_blur_valid
+      && fbos->optimized_blur_sdr_tf == sdr_tf
+      && optimized_buffers_fit(fbos, width, height, format)
+      && (!needs_no_blur || offscreen_buffer_matches(fbos->optimized_no_blur_buffer, width, height, format));
+}
+
+// Untagged SDR uses sRGB. Only PQ output selects the configured SDR
+// transfer function. Cache preflight and pass construction must agree.
+static enum wlr_color_transfer_function composition_sdr_tf(
+    enum wlr_color_transfer_function output_tf, enum wlr_color_transfer_function pq_sdr_transfer
+) {
+  return output_tf == WLR_COLOR_TRANSFER_FUNCTION_ST2084_PQ ? pq_sdr_transfer : WLR_COLOR_TRANSFER_FUNCTION_SRGB;
+}
+
+bool fx_renderer_optimized_blur_ready(
+    struct wlr_output* output, int width, int height, uint32_t output_format, struct wlr_color_transform* transform,
+    bool needs_no_blur
+) {
+  const struct fx_offscreen_buffers* fbos = fx_offscreen_buffers_lookup(output);
+  if (fbos == NULL) {
+    return false;
+  }
+  enum wlr_color_transfer_function sdr_tf = 0;
+  if (transform != NULL) {
+    struct output_transform_state state = {.tf = WLR_COLOR_TRANSFER_FUNCTION_EXT_LINEAR};
+    if (!output_transform_collect(&state, transform)) {
+      return false;
+    }
+    sdr_tf = composition_sdr_tf(state.tf, fx_output_get_sdr_transfer_function(output));
+  }
+  return optimized_cache_matches(
+      fbos, width, height, effect_buffer_format(fbos->renderer, output_format, transform != NULL, false), sdr_tf,
+      needs_no_blur
+  );
 }
 
 static void output_target_size(const struct fx_gles_render_pass* pass, int* out_w, int* out_h) {
@@ -3516,16 +3531,6 @@ static bool optimized_blur_target_aligned(const struct fx_gles_render_pass* pass
   int out_w, out_h;
   output_target_size(pass, &out_w, &out_h);
   return pass->buffer->buffer->width == out_w && pass->buffer->buffer->height == out_h;
-}
-
-static bool optimized_buffers_fit(const struct fx_gles_render_pass* pass, const struct fx_offscreen_buffers* fbos) {
-  int width, height;
-  output_target_size(pass, &width, &height);
-  return offscreen_buffer_matches(
-             pass, fbos->optimized_blur_buffer, blur_level_dim(width, 2), blur_level_dim(height, 2)
-         )
-      && fbos->optimized_blur_source_width == width
-      && fbos->optimized_blur_source_height == height;
 }
 
 // True when fx_render_pass_add_texture would draw the full-resolution blur
@@ -3692,10 +3697,9 @@ void fx_render_pass_add_blur(struct fx_gles_render_pass* pass, struct fx_render_
   const bool use_optimized = !backdrop
       && fx_options->use_optimized_blur
       && can_sample_optimized
-      && fbos->optimized_blur_valid
-      && fbos->optimized_blur_sdr_tf == linear_sdr_tf(pass)
-      && optimized_buffers_fit(pass, fbos)
-      && (!has_strength || offscreen_buffer_matches(pass, fbos->optimized_no_blur_buffer, out_w, out_h));
+      && optimized_cache_matches(
+          fbos, out_w, out_h, offscreen_buffer_format(pass, false), linear_sdr_tf(pass), has_strength
+      );
   struct fx_framebuffer* buffer = NULL;
   bool buffer_leased = false;
   // A backdrop program replaces the blur, so the composite always draws its buffer.
@@ -3895,19 +3899,13 @@ finish:
   TRACY_BOTH_ZONES_END;
 }
 
-static bool optimized_blur_usable(const struct fx_gles_render_pass* pass, const struct fx_offscreen_buffers* fbos) {
-  return optimized_blur_target_aligned(pass)
-      && fbos != NULL
-      && fbos->optimized_blur_buffer != NULL
-      && fbos->optimized_blur_valid
-      && fbos->optimized_blur_sdr_tf == linear_sdr_tf(pass)
-      && optimized_buffers_fit(pass, fbos);
-}
-
 bool fx_render_pass_has_usable_optimized_blur(
     const struct fx_gles_render_pass* pass, const struct fx_offscreen_buffers* fbos
 ) {
-  return optimized_blur_usable(pass, fbos);
+  int width, height;
+  output_target_size(pass, &width, &height);
+  return optimized_blur_target_aligned(pass)
+      && optimized_cache_matches(fbos, width, height, offscreen_buffer_format(pass, false), linear_sdr_tf(pass), false);
 }
 
 bool fx_render_pass_add_optimized_blur(
@@ -3958,7 +3956,9 @@ bool fx_render_pass_add_optimized_blur(
   struct fx_offscreen_buffers* fbos = pass->fx_offscreen_buffers;
   const int half_w = blur_level_dim(pass->buffer->buffer->width, 2);
   const int half_h = blur_level_dim(pass->buffer->buffer->height, 2);
-  if (!optimized_buffers_fit(pass, fbos)) {
+  if (!optimized_buffers_fit(
+          fbos, pass->buffer->buffer->width, pass->buffer->buffer->height, offscreen_buffer_format(pass, false)
+      )) {
     fbos->optimized_blur_valid = false;
   }
   struct fx_framebuffer* blur_buffer =
@@ -4232,12 +4232,7 @@ struct fx_gles_render_pass* fx_begin_buffer_pass(
       free(pass);
       return NULL;
     }
-    // The supplied transform's EOTF stage says how the frame is written, not
-    // how its content is decoded: untagged SDR is sRGB, so only a PQ
-    // destination reselects the SDR decode curve (the sdr_transfer setting).
-    if (state.tf == WLR_COLOR_TRANSFER_FUNCTION_ST2084_PQ) {
-      sdr_tf = pq_sdr_transfer;
-    }
+    sdr_tf = composition_sdr_tf(state.tf, pq_sdr_transfer);
     struct wlr_allocator* allocator = output_buffers != NULL ? output_buffers->allocator : renderer->allocator;
     if (allocator == NULL) {
       wlr_log(WLR_ERROR, "No allocator available for FP16 blend buffer");

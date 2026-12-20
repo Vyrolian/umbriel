@@ -357,6 +357,10 @@ namespace umbriel {
           boolean("enabled", &In::Touch::enabled),
           text("map_to_output", &In::Touch::mapToOutput),
       };
+      static const std::vector<Choice<bool>> middleScrollModes{
+          {.name = "windows", .value = true},
+          {.name = "hold", .value = false},
+      };
       static const Fields<In::Cursor> cursor{
           text("theme", &In::Cursor::theme),
           integer("size", 1, 512, &In::Cursor::size),
@@ -364,6 +368,13 @@ namespace umbriel {
           boolean("follows_focus", &In::Cursor::followsFocus),
           boolean("warp_on_open", &In::Cursor::warpOnOpen),
           boolean("hide_when_typing", &In::Cursor::hideWhenTyping),
+          boolean("shake", &In::Cursor::shake),
+          boolean("middle_click_scroll", &In::Cursor::middleClickScroll),
+          choice("middle_click_scroll_mode", &In::Cursor::middleScrollWindows, middleScrollModes, Case::Fold),
+          real("middle_click_scroll_speed", 0.01, 20.0, &In::Cursor::middleScrollSpeed),
+          real("middle_click_scroll_acceleration", 0.1, 4.0, &In::Cursor::middleScrollAcceleration),
+          integer("middle_click_scroll_dead_zone", 0, 400, &In::Cursor::middleScrollDeadZone),
+          integer("middle_click_scroll_hold_ms", 1, 5000, &In::Cursor::middleScrollHoldMs),
           integer("hide_timeout_ms", 0, 3600000, &In::Cursor::hideTimeoutMs),
           boolean("hide_on_touch", &In::Cursor::hideOnTouch),
       };

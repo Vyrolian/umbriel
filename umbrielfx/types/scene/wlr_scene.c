@@ -532,7 +532,7 @@ struct scene_update_data {
   struct wl_list* outputs;
   bool calculate_visibility;
   bool restack_xwayland_surfaces;
-  bool seen_optimized_blur_consumer;
+  pixman_region32_t optimized_consumers;
   // A batch already damaged changed nodes' old pixels. Collect visibility gains only.
   pixman_region32_t* visible_out;
 
@@ -860,13 +860,24 @@ static bool scene_node_update_iterator(
   struct scene_update_data* data = _data;
 
   if (node->type == WLR_SCENE_NODE_OPTIMIZED_BLUR) {
-    struct wlr_scene_optimized_blur* scene_blur = wlr_scene_optimized_blur_from_node(node);
-    if (scene_blur->dirty && data->seen_optimized_blur_consumer) {
-      // Restore the visible region back to default, without any opaque
-      // regions. This ensures that all nodes below are fully re-rendered
-      // and not culled by above nodes.
-      pixman_region32_clear(data->visible);
-      pixman_region32_copy(data->visible, data->update_region);
+    const struct wlr_scene_optimized_blur* marker = wlr_scene_optimized_blur_from_node(node);
+    if (marker->dirty && pixman_region32_not_empty(&data->optimized_consumers)) {
+      // Each marker covers one output. A joint update must preserve the
+      // occlusion already calculated outside that marker.
+      pixman_region32_t area;
+      pixman_region32_init_rect(&area, lx, ly, marker->width, marker->height);
+      pixman_region32_intersect(&area, &area, data->update_region);
+      if (acc_clip != NULL) {
+        pixman_region32_intersect(&area, &area, acc_clip);
+      }
+      pixman_region32_t consumers;
+      pixman_region32_init(&consumers);
+      pixman_region32_intersect(&consumers, &area, &data->optimized_consumers);
+      if (pixman_region32_not_empty(&consumers)) {
+        pixman_region32_union(data->visible, data->visible, &area);
+      }
+      pixman_region32_fini(&consumers);
+      pixman_region32_fini(&area);
     }
   }
 
@@ -923,21 +934,38 @@ static bool scene_node_update_iterator(
     const struct wlr_scene_blur* blur = wlr_scene_blur_from_node(node);
     struct blur_data effective;
     if (blur->should_only_blur_bottom_layer) {
-      data->seen_optimized_blur_consumer |= scene_blur_node_effective(data->scene, blur, NULL);
+      if (scene_blur_node_effective(data->scene, blur, NULL)) {
+        pixman_region32_union(&data->optimized_consumers, &data->optimized_consumers, &node->visible);
+      }
     } else if (
         data->calculate_visibility
         && !pixman_region32_equal(data->visible, data->update_region)
         && scene_blur_node_effective(data->scene, blur, &effective)
     ) {
-      // Live blur samples behind opaque edges. Restore only that footprint for nodes below the blur.
-      float scale = 1.0f;
-      struct wlr_scene_output* output;
-      wl_list_for_each(output, data->outputs, link) { scale = fminf(scale, output->output->scale); }
+      // Each output samples its own framebuffer. Clip before expansion so
+      // an adjacent blur cannot pull in pixels, and again after expansion
+      // so the kernel halo cannot cross a display edge.
+      const int radius = blur_data_calc_size(&effective);
       pixman_region32_t samples;
       pixman_region32_init(&samples);
-      wlr_region_expand(&samples, &node->visible, (int)ceilf(blur_data_calc_size(&effective) / scale));
-      pixman_region32_intersect(&samples, &samples, data->update_region);
-      pixman_region32_union(data->visible, data->visible, &samples);
+      if (wl_list_empty(data->outputs)) {
+        wlr_region_expand(&samples, &node->visible, radius);
+        pixman_region32_intersect(&samples, &samples, data->update_region);
+        pixman_region32_union(data->visible, data->visible, &samples);
+      }
+      struct wlr_scene_output* output;
+      wl_list_for_each(output, data->outputs, link) {
+        int width, height;
+        wlr_output_effective_resolution(output->output, &width, &height);
+        pixman_region32_intersect_rect(&samples, &node->visible, output->x, output->y, width, height);
+        if (pixman_region32_empty(&samples)) {
+          continue;
+        }
+        wlr_region_expand(&samples, &samples, (int)ceilf(radius / fminf(1.0f, output->output->scale)));
+        pixman_region32_intersect_rect(&samples, &samples, output->x, output->y, width, height);
+        pixman_region32_intersect(&samples, &samples, data->update_region);
+        pixman_region32_union(data->visible, data->visible, &samples);
+      }
       pixman_region32_fini(&samples);
     }
   }
@@ -1047,7 +1075,9 @@ void scene_update_region_collect(
   };
 
   // update node visibility and output enter/leave events
+  pixman_region32_init(&data.optimized_consumers);
   scene_nodes_in_box(&scene->tree.node, &data.update_box, scene_node_update_iterator, &data);
+  pixman_region32_fini(&data.optimized_consumers);
 
   pixman_region32_fini(&visible);
 }
@@ -3690,10 +3720,28 @@ static bool scene_output_build_state(
   const bool defer_scratch_retirement =
       options->defer_scratch_retirement && is_scene_blur_enabled(&scene_output->scene->blur_data);
   struct scene_blur_usage blur_usage = scene_entries_classify_blur(scene_output->scene, effects, list_data, list_len);
-  const bool has_optimized_blur = fbos != NULL && fbos->optimized_blur_buffer != NULL && fbos->optimized_blur_valid;
-  const bool has_optimized_no_blur = fbos != NULL && fbos->optimized_no_blur_buffer != NULL;
+  if (gamma_lut != scene_output->prev_gamma_lut_color_transform
+      || scene_output->prev_supplied_color_transform != options->color_transform
+      || scene_output->color_transform_dirty
+      || (state->committed & WLR_OUTPUT_STATE_IMAGE_DESCRIPTION)) {
+    const struct wlr_output_image_description* output_description = output_pending_image_description(output, state);
+    if (!scene_output_combine_color_transforms(scene_output, options->color_transform, output_description, gamma_lut)) {
+      return false;
+    }
+  }
+
+  // Prepare the wallpaper before classifying effects and captures. Restoring
+  // occluded nodes can change which effects are visible on this output.
+  uint32_t target_format = options->swapchain != NULL ? options->swapchain->format.format : output->render_format;
+  if (options->swapchain == NULL && (state->committed & WLR_OUTPUT_STATE_RENDER_FORMAT)) {
+    target_format = state->render_format;
+  }
   const bool need_optimized_uncull = blur_usage.has_optimized_consumer
-      && (!has_optimized_blur || (blur_usage.has_partial_optimized && !has_optimized_no_blur));
+      && (blur_usage.has_dirty_optimized_marker
+          || !fx_renderer_optimized_blur_ready(
+              output, resolution_width, resolution_height, target_format, scene_output->combined_color_transform,
+              blur_usage.has_partial_optimized
+          ));
   struct wlr_box rebuild_box = {0};
   const bool rebuild_optimized_blur = need_optimized_uncull
       && scene_output_mark_optimized_blur_dirty(
@@ -3720,8 +3768,21 @@ static bool scene_output_build_state(
     rebuild_render_list(&scene_output->scene->tree.node, &list_walk_box, &list_con, &render_data);
     list_data = render_data.entries;
     list_len = render_data.entry_count;
-    blur_usage.has_dirty_optimized_marker = true;
+    blur_usage = scene_entries_classify_blur(scene_output->scene, effects, list_data, list_len);
+
+    // Every swapchain buffer must discard pixels from a previous live
+    // fallback, even if the next frame changes only a small overlay.
+    pixman_region32_t damage;
+    pixman_region32_init_rect(
+        &damage, rebuild_box.x - scene_output->x, rebuild_box.y - scene_output->y, rebuild_box.width, rebuild_box.height
+    );
+    logical_to_buffer_coords(&damage, &render_data, true);
+    pixman_region32_intersect_rect(&damage, &damage, 0, 0, resolution_width, resolution_height);
+    wlr_damage_ring_add(&scene_output->damage_ring, &damage);
+    pixman_region32_union(&scene_output->pending_commit_damage, &scene_output->pending_commit_damage, &damage);
+    pixman_region32_fini(&damage);
   }
+  blur_usage.cache_ready = !need_optimized_uncull;
   render_data.has_optimized_blur_consumer = blur_usage.has_optimized_consumer;
 
   if (!capture_exclusion
@@ -3923,17 +3984,6 @@ static bool scene_output_build_state(
     timer->pre_render_duration = timespec_to_nsec(&duration);
   }
 
-  if (gamma_lut != scene_output->prev_gamma_lut_color_transform
-      || scene_output->prev_supplied_color_transform != options->color_transform
-      || scene_output->color_transform_dirty
-      || (state->committed & WLR_OUTPUT_STATE_IMAGE_DESCRIPTION)) {
-    const struct wlr_output_image_description* output_description = output_pending_image_description(output, state);
-    if (!scene_output_combine_color_transforms(scene_output, options->color_transform, output_description, gamma_lut)) {
-      wlr_buffer_unlock(buffer);
-      return false;
-    }
-  }
-
   scene_output->in_point++;
   const struct wlr_buffer_pass_options pass_options = {
       .timer = timer ? timer->render_timer : NULL,
@@ -3945,7 +3995,7 @@ static bool scene_output_build_state(
   const bool blur_composition = wlr_renderer_is_fx(output->renderer)
       && (is_scene_blur_enabled(&scene_output->scene->blur_data) || (effects != NULL && effects->backdrop > 0))
       && (blur_samples_composition(
-              scene_output, buffer, &blur_usage, pass_options.color_transform != NULL,
+              buffer, &blur_usage, pass_options.color_transform != NULL,
               unfiltered_pass || render_data.transient_effects || render_data.persistent_visible
           )
           || (unfiltered_pass && capture_exclusion && capture_list_has_blur(scene_output, render_data.logical)));
@@ -3982,8 +4032,7 @@ static bool scene_output_build_state(
   fx_pass->defer_scratch_retirement = defer_scratch_retirement;
   fx_pass->output_buffer->capture_sdr = options->capture_sdr && fx_pass->has_color_transform;
   bool should_compensate_blur = scene_output_prepare_blur_damage(
-      scene_output, state, buffer, fx_pass, &render_data, &blur_usage, fbos, rebuild_optimized_blur, &rebuild_box,
-      blur_composition
+      scene_output, state, buffer, fx_pass, &render_data, &blur_usage, fbos, rebuild_optimized_blur, blur_composition
   );
 
   if (fx_pass->has_blur || render_data.transient_effects || render_data.persistent_visible) {
@@ -4018,6 +4067,11 @@ static bool scene_output_build_state(
     for (int i = list_len - 1; i >= 0; i--) {
       struct render_list_entry* entry = &list_data[i];
 
+      // An opaque window above a wallpaper capture cannot replace the clear
+      // beneath it. Otherwise the cache can retain pixels from the last frame.
+      if (rebuild_optimized_blur && entry->node->type == WLR_SCENE_NODE_OPTIMIZED_BLUR) {
+        break;
+      }
       // Opaque nodes above a live blur cannot replace the clear it samples underneath them.
       if (entry->node->type == WLR_SCENE_NODE_BLUR && blur_usage.has_live_consumer) {
         break;

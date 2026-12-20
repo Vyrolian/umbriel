@@ -3428,15 +3428,23 @@ static bool test_sdr_composition_selection(struct fixture* fixture) {
   struct wlr_scene_output* output = scene != NULL ? wlr_scene_output_create(scene, fixture->output) : NULL;
   const float white[4] = {1, 1, 1, 1};
   struct wlr_scene_rect* background =
-      scene != NULL ? wlr_scene_rect_create(&scene->tree, TEST_WIDTH, TEST_HEIGHT, white) : NULL;
+      scene != NULL ? wlr_scene_rect_create(&scene->tree, TEST_WIDTH / 2, TEST_HEIGHT, white) : NULL;
   struct wlr_scene_optimized_blur* optimized =
       scene != NULL ? wlr_scene_optimized_blur_create(&scene->tree, TEST_WIDTH, TEST_HEIGHT) : NULL;
+  const float black[4] = {0, 0, 0, 1};
+  struct wlr_scene_rect* browser =
+      scene != NULL ? wlr_scene_rect_create(&scene->tree, TEST_WIDTH, TEST_HEIGHT, black) : NULL;
   struct wlr_scene_blur* blur = scene != NULL ? wlr_scene_blur_create(&scene->tree, TEST_WIDTH, TEST_HEIGHT) : NULL;
-  bool ok = check(output != NULL && background != NULL && optimized != NULL && blur != NULL, "create selection scene");
+  bool ok = check(
+      output != NULL && background != NULL && optimized != NULL && browser != NULL && blur != NULL,
+      "create selection scene"
+  );
   if (!ok) {
     goto out;
   }
   wlr_scene_output_set_direct_scanout_enabled(output, false);
+  // The right half relies on the clear beneath the opaque window.
+  wlr_scene_set_background_color(scene, white);
   // Darken the white backdrop so a skipped blur fails the pixel check.
   wlr_scene_set_blur_data(scene, 1, 1, 0, 0.5f, 1, 1);
   wlr_scene_blur_set_should_only_blur_bottom_layer(blur, true);
@@ -3477,8 +3485,12 @@ static bool test_sdr_composition_selection(struct fixture* fixture) {
     goto out;
   }
   struct wlr_buffer* warmed = NULL;
-  for (size_t frame = 0; frame < 2; frame++) {
-    if (frame == 1) {
+  for (size_t frame = 0; frame < 4; frame++) {
+    if (frame == 2) {
+      // A stale transfer function must rebuild from white, never sample the black window.
+      fbos->optimized_blur_sdr_tf = WLR_COLOR_TRANSFER_FUNCTION_SRGB;
+      wlr_scene_rect_set_color(overlay, red);
+    } else if (frame == 1 || frame == 3) {
       wlr_scene_rect_set_color(overlay, blue);
     }
     struct wlr_output_state state;
@@ -3486,11 +3498,12 @@ static bool test_sdr_composition_selection(struct fixture* fixture) {
     const struct wlr_scene_output_state_options options = {.swapchain = swapchain};
     bool built = wlr_scene_output_build_state(output, &state, &options) && state.buffer != NULL;
     ok = check(built, "build partial-damage frame") && ok;
-    ok = check(!fbos->sdr_composition_valid && !optimized->dirty, "partial-damage cached blur renders directly") && ok;
+    ok =
+        check(fbos->sdr_composition_valid == (frame == 2) && !optimized->dirty, "only mismatched cache rebuilds") && ok;
     if (built) {
       if (frame == 0) {
         warmed = state.buffer;
-      } else {
+      } else if (frame != 2) {
         const pixman_box32_t* damage = pixman_region32_extents(&state.damage);
         ok = check(
                  damage->x1 == 0 && damage->y1 == 0 && damage->x2 == TEST_WIDTH / 2 && damage->y2 == TEST_HEIGHT,
@@ -3504,9 +3517,9 @@ static bool test_sdr_composition_selection(struct fixture* fixture) {
       for (size_t half = 0; half < 2; half++) {
         const float base = half == 0 ? tinted : backdrop;
         const uint8_t expected[4] = {
-            to_u8(base + (half == 0 && frame == 1 ? 0.25f : 0.0f)),
+            to_u8(base + (half == 0 && frame % 2 == 1 ? 0.25f : 0.0f)),
             to_u8(base),
-            to_u8(base + (half == 0 && frame == 0 ? 0.25f : 0.0f)),
+            to_u8(base + (half == 0 && frame % 2 == 0 ? 0.25f : 0.0f)),
             255,
         };
         ok = fixture_read_display_pixel(
@@ -3520,6 +3533,39 @@ static bool test_sdr_composition_selection(struct fixture* fixture) {
     }
     wlr_output_state_finish(&state);
   }
+  // A failed copy falls back to the black window on A. Repair the wallpaper
+  // on B with only the left half damaged, then return to A. The right half
+  // must be repaired there too, even though no client damaged it.
+  struct wlr_buffer* held = NULL;
+  const uint8_t live[4] = {0, 0, 0, 255};
+  const uint8_t recovered[4] = {to_u8(0.75f), to_u8(0.75f), to_u8(0.75f), 255};
+  for (size_t frame = 0; frame < 3; frame++) {
+    wlr_scene_rect_set_color(overlay, frame == 1 ? blue : red);
+    if (frame == 0) {
+      fbos->optimized_blur_valid = false;
+      fx_renderer_fail_target_copies_for_test(fixture->renderer, true);
+    }
+    struct wlr_output_state state;
+    wlr_output_state_init(&state);
+    const struct wlr_scene_output_state_options options = {.swapchain = swapchain};
+    bool built = wlr_scene_output_build_state(output, &state, &options) && state.buffer != NULL;
+    fx_renderer_fail_target_copies_for_test(fixture->renderer, false);
+    ok = check(built, "build rotating blur recovery frame") && ok;
+    if (built) {
+      ok = check((state.buffer == warmed) == (frame != 1), "alternate swapchain buffers during recovery") && ok;
+      ok = check(fbos->optimized_blur_valid == (frame != 0), "retry failed wallpaper copy") && ok;
+      ok = fixture_read_display_pixel(fixture, state.buffer, TEST_WIDTH * 3 / 4, TEST_HEIGHT / 2, pixels[1]) && ok;
+      if (frame == 0) {
+        ok = check(codes_close(pixels[1], live, 1), "failed copy exercises live fallback") && ok;
+      } else {
+        ok = check(codes_close(pixels[1], recovered, 1), "recovery reaches every swapchain buffer") && ok;
+      }
+      wlr_scene_output_acknowledge_damage_for_test(output, &state);
+    }
+    wlr_buffer_unlock(held);
+    held = built && frame < 2 ? wlr_buffer_lock(state.buffer) : NULL;
+    wlr_output_state_finish(&state);
+  }
   wlr_scene_node_destroy(&overlay->node);
   wlr_scene_blur_set_strength(blur, 1.0f);
 
@@ -3527,17 +3573,40 @@ static bool test_sdr_composition_selection(struct fixture* fixture) {
   wlr_scene_blur_set_should_only_blur_bottom_layer(blur, false);
   ok = render_metadata_scene(fixture, output, false, pixels) && ok;
   ok = check(fbos->optimized_blur_valid && fbos->sdr_composition_valid, "live blur composes offscreen") && ok;
-  ok = check(codes_close(pixels[0], blurred, 1), "offscreen frame draws live blur") && ok;
+  ok = check(codes_close(pixels[0], live, 1), "offscreen frame draws live blur") && ok;
 
   wlr_scene_blur_set_should_only_blur_bottom_layer(blur, true);
   ok = render_metadata_scene(fixture, output, false, pixels) && ok;
   ok = check(!fbos->sdr_composition_valid, "cache-only blur resumes direct rendering") && ok;
 
-  // Without a usable cache, blur falls back to live pixels.
+  ok = check(codes_close(pixels[0], blurred, 1), "restored wallpaper after live blur") && ok;
   fbos->optimized_blur_valid = false;
   ok = render_metadata_scene(fixture, output, false, pixels) && ok;
   ok = check(fbos->sdr_composition_valid, "invalid cache composes offscreen") && ok;
-  ok = check(codes_close(pixels[0], blurred, 1), "fallback frame draws live blur") && ok;
+  ok = check(codes_close(pixels[0], blurred, 1), "invalid cache rebuilds wallpaper blur") && ok;
+
+  // A pending output change can invalidate a clean marker without changing
+  // the window tree. Both directions must capture the wallpaper again.
+  if (fixture->renderer->features.output_color_transform) {
+    ok = render_metadata_scene(fixture, output, true, pixels) && ok;
+    ok = check(
+             fbos->optimized_blur_valid
+                 && fbos->optimized_blur_sdr_tf == fx_output_get_sdr_transfer_function(fixture->output)
+                 && pixels[0][0] > 0
+                 && pixels[1][0] > 0,
+             "HDR transition rebuilds from the wallpaper and clear"
+         )
+        && ok;
+    ok = render_metadata_scene(fixture, output, false, pixels) && ok;
+    ok = check(
+             fbos->optimized_blur_valid
+                 && fbos->optimized_blur_sdr_tf == 0
+                 && codes_close(pixels[0], blurred, 1)
+                 && codes_close(pixels[1], blurred, 1),
+             "returning to SDR restores the encoded wallpaper"
+         )
+        && ok;
+  }
 out:
   wlr_swapchain_destroy(swapchain);
   if (scene != NULL) {

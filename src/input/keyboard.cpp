@@ -440,7 +440,9 @@ namespace umbriel {
       );
       handled = handled || confirmationConsumed;
       std::optional<Keybind> matched;
-      if (!confirmationConsumed) {
+      if (!handled && rawSym == XKB_KEY_Escape && m_server->cursor()->cancelMiddleScroll()) {
+        handled = true;
+      } else if (!confirmationConsumed) {
         // Snapshot before the press action can change focus, submap, or configuration.
         for (int i = 0; i < nsyms; ++i) {
           const Keybind* release = m_server->matchKeybind(syms[i], rawSym, modifiers, true);
