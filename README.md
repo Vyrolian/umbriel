@@ -13,6 +13,22 @@
 
 # Umbriel
 
+This fork of [Umbriel](https://github.com/noctalia-dev/umbriel) adjusts cursor gestures, middle-button scrolling and blur rendering.
+
+## Arch Linux
+
+With `base-devel` and `git` installed, run these commands as a regular user to build and install from the fork’s main branch.
+
+```sh
+mkdir -p umbriel-vyro && cd umbriel-vyro
+curl -fLO https://raw.githubusercontent.com/Vyrolian/umbriel/main/tools/arch/PKGBUILD
+makepkg -si
+```
+
+The `umbriel-vyro` package conflicts with stock `umbriel`. It keeps the same commands, desktop session and configuration directory. To update, download the latest PKGBUILD again and rerun `makepkg -si`.
+
+## Overview
+
 A Wayland compositor designed for daily use, with scrolling, dwindle, master, and stacking layouts, per-output workspaces, window rules, blur, shadows, and fluid animations.
 
 It runs independently and pairs with [Noctalia](https://github.com/noctalia-dev/noctalia), which provides a first-class desktop shell on top. Under the hood: C++23, [wlroots](https://gitlab.freedesktop.org/wlroots/wlroots), and `umbrielfx`, an in-tree hard fork of [SceneFX](https://github.com/wlrfx/scenefx).
